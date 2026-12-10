@@ -14,6 +14,27 @@ DeBERTa-v3 cross-encoder ensemble, distilled into a small model served on a CPU.
 confidence interval, every run has a prediction written before it (`docs/lab_notebook.md`), and the official
 test set was scored once, with the systems declared in advance.
 
+## Use the model in 2 minutes (CPU only, no API key)
+
+```bash
+pip install onnxruntime transformers huggingface_hub numpy
+python examples/quickstart.py
+```
+```
+1. 0.969  Silicone case for iPhone 12, soft touch Apple Black
+2. 0.839  Clear case for iPhone 12 Pro Max, shockproof Spigen
+3. 0.469  Tempered glass screen protector for iPhone 12 amFilm
+4. 0.233  Samsung 25W USB-C fast charger Samsung
+```
+`examples/quickstart.py` downloads the model from [Hugging Face](https://huggingface.co/jasirjru/shoprank-reranker-minilm-int8)
+(about 35 MB, once) and ranks four products for "iphone 12 case". The file is standalone: copy it anywhere.
+
+**In your own site search:** your search finds 20-200 candidates, ShopRank puts the best first.
+`examples/site_search.py` is a complete example: load the model once at server start, optional typo correction
+(the same rule as the API), and a `rerank(query, candidates)` function to call from your search endpoint. Both
+are explained step by step in the [model card](docs/MODEL_CARD.md). To run the full HTTP API instead, see
+[Serving](#serving).
+
 ## Results on the official test set (scored once)
 
 ESCI Task 1 test, US, small version: 8,956 queries / 181,701 judged (query, product) pairs. Metric: nDCG over

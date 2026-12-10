@@ -27,7 +27,154 @@ Qwen3-Reranker-0.6B (596M) 0.8540, both below this model's 0.8667 (paired CIs ex
 ## Speed (laptop CPU, 16 threads, one model call at a time)
 p50 69 ms, p95 232 ms for one request of ~16 candidates; 217-230 pairs/s (~11 requests/s) per process.
 
-## Download and use
+## Quick start (any computer, CPU only, no API key)
+
+1. Install four libraries (Python 3.10 or newer):
+   ```bash
+   pip install onnxruntime transformers huggingface_hub numpy
+   ```
+2. Run this (also in the GitHub repo as `examples/quickstart.py`):
+   ```python
+   import numpy as np
+   import onnxruntime as ort
+   from huggingface_hub import snapshot_download
+   from transformers import AutoTokenizer
+
+   # Download the model once (about 35 MB); later runs use the saved copy and work offline.
+   path = snapshot_download("jasirjru/shoprank-reranker-minilm-int8")
+   tokenizer = AutoTokenizer.from_pretrained(path)
+   model = ort.InferenceSession(f"{path}/model_int8.onnx", providers=["CPUExecutionProvider"])
+
+   query = "iphone 12 case"
+   # One text per product: title, brand, colour, bullets joined by single spaces (leave out what you don't have).
+   products = [
+       "Samsung 25W USB-C fast charger Samsung",
+       "Tempered glass screen protector for iPhone 12 amFilm",
+       "Clear case for iPhone 12 Pro Max, shockproof Spigen",
+       "Silicone case for iPhone 12, soft touch Apple Black",
+   ]
+
+   inputs = tokenizer([query] * len(products), products, truncation=True, max_length=128,
+                      padding=True, return_tensors="np")
+   scores = model.run(["logits"], {k: v.astype(np.int64) for k, v in inputs.items()})[0].ravel()
+
+   for rank, (score, product) in enumerate(sorted(zip(scores, products), reverse=True), start=1):
+       print(f"{rank}. {score:.3f}  {product}")  # higher score = better match
+   ```
+3. Output:
+   ```
+   1. 0.969  Silicone case for iPhone 12, soft touch Apple Black
+   2. 0.839  Clear case for iPhone 12 Pro Max, shockproof Spigen
+   3. 0.469  Tempered glass screen protector for iPhone 12 amFilm
+   4. 0.233  Samsung 25W USB-C fast charger Samsung
+   ```
+   The exact match comes first, then the near-substitute, the accessory, and the unrelated product. Scores compare
+   products within one query; they are not probabilities.
+
+## Use it in your own site search
+
+ShopRank re-ranks; it does not search your catalogue. Your existing search (keyword, vector or database) finds the
+candidates, and ShopRank puts the best one first:
+
+```
+shopper's query -> fix typos (optional) -> your search finds 20-200 candidates
+                -> ShopRank re-orders them -> show them best first
+```
+
+A complete, runnable file is `examples/site_search.py` in the GitHub repo. The core, for products stored as
+dictionaries:
+
+```python
+import numpy as np
+import onnxruntime as ort
+from huggingface_hub import snapshot_download
+from transformers import AutoTokenizer
+
+# Load ONCE when your server starts, not on every request.
+PATH = snapshot_download("jasirjru/shoprank-reranker-minilm-int8")
+TOKENIZER = AutoTokenizer.from_pretrained(PATH)
+MODEL = ort.InferenceSession(f"{PATH}/model_int8.onnx", providers=["CPUExecutionProvider"])
+FIELDS = ("title", "brand", "color", "bullets")  # the order the model was trained with
+
+
+def product_text(product: dict) -> str:
+    """Exactly the text the model was trained on: the fields joined by single spaces, missing ones left out."""
+    return " ".join(str(product[f]) for f in FIELDS if product.get(f)).strip()
+
+
+def rerank(query: str, candidates: list[dict]) -> list[dict]:
+    """Return the candidates best first, each with a 'score' (higher = better match)."""
+    if not candidates:
+        return []
+    texts = [product_text(p) for p in candidates]
+    inputs = TOKENIZER([query] * len(texts), texts, truncation=True, max_length=128,
+                       padding=True, return_tensors="np")
+    scores = MODEL.run(["logits"], {k: v.astype(np.int64) for k, v in inputs.items()})[0].ravel()
+    ranked = sorted(zip(scores, range(len(candidates))), key=lambda s: -s[0])
+    return [{**candidates[i], "score": round(float(score), 3)} for score, i in ranked]
+
+
+# In your search endpoint:
+#   results = rerank(query, your_search(query, limit=50))
+```
+
+What to expect:
+- **Speed:** on a laptop CPU, one search of about 16 products takes about 70 ms (median), roughly 230 products
+  per second per process. No GPU needed.
+- **Input:** text only (title, brand, colour, bullets). Images are not used. Longer inputs are cut at 128 tokens.
+- **Fit:** trained on English Amazon-style product search. Test it on your own searches first; for the best
+  results, fine-tune it on your own search data with the training code in the GitHub repo.
+
+## Optional: fix typos before ranking
+
+One typo in a query costs the ranker about 0.026 dev nDCG; correcting the query first wins back 87-90% of that.
+The download already contains `spell_vocab.json` (word counts from 1.2M Amazon product titles, brands and
+colours). `fix_typos` below applies the same rule as the ShopRank API; it gave identical output to the API's
+corrector on all 33,873 dev queries it was checked on (clean and with injected typos):
+
+```python
+import json
+
+with open(f"{PATH}/spell_vocab.json", encoding="utf-8") as f:
+    VOCAB = json.load(f)  # word -> count in the catalogue
+LETTERS = "abcdefghijklmnopqrstuvwxyz"
+
+
+def fix_typos(query: str) -> str:
+    """A word of 4+ letters seen fewer than 5 times in the catalogue is replaced by the most frequent catalogue
+    word exactly one edit away (delete, insert, replace, or swap two neighbours), but only if that word is at
+    least 10x more frequent. Words with digits or symbols are never changed."""
+    def fix(word: str) -> str:
+        low = word.lower()
+        if len(word) < 4 or not word.isalpha() or not word.isascii() or VOCAB.get(low, 0) >= 5:
+            return word
+        splits = [(low[:i], low[i:]) for i in range(len(low) + 1)]
+        edits = ({a + b[1:] for a, b in splits if b}
+                 | {a + b[1] + b[0] + b[2:] for a, b in splits if len(b) > 1}
+                 | {a + c + b[1:] for a, b in splits if b for c in LETTERS}
+                 | {a + c + b for a, b in splits for c in LETTERS})
+        options = [w for w in edits if w != low and VOCAB.get(w, 0) >= 5]
+        if not options:
+            return word
+        best = max(options, key=lambda w: (VOCAB[w], w))
+        return best if VOCAB[best] >= 10 * max(1, VOCAB.get(low, 0)) else word
+
+    words = query.split()
+    fixed = [fix(w) for w in words]
+    return query if fixed == words else " ".join(fixed)
+
+
+print(fix_typos("usb c cbale 6ft"))  # usb c cable 6ft
+```
+Known misses: misspellings that are common in product titles stay ("wirless"), and rare non-English words or names
+can be changed into English words ("llaves" -> "leaves", "nivda" -> "nivea").
+
+## Run the full ranking API instead
+
+The GitHub repo serves the same model as an HTTP API (`POST /rank`) with input checks, typo correction and request
+limits built in: see "Serving" in its README (Docker, or a light install without PyTorch).
+
+## Files and checksums
 Published files (identical in both places, SHA-256 in `SHA256SUMS`): `model_int8.onnx`, `tokenizer.json`,
 `tokenizer_config.json`, `serving.json` (input fields, max length), `quality.json` (dev results), and since
 v1.1 `spell_vocab.json` (catalogue word counts for query spell correction).
@@ -35,26 +182,6 @@ v1.1 `spell_vocab.json` (catalogue word counts for query spell correction).
 - GitHub release v1.1: https://github.com/jasirjru/shoprank/releases/tag/v1.1
 - In the GitHub repo: `uv run python -m shoprank.serve.fetch` downloads them into the folder the API reads and
   checks every SHA-256.
-
-Without this repo (onnxruntime + transformers only):
-```python
-import numpy as np
-import onnxruntime as ort
-from huggingface_hub import snapshot_download
-from transformers import AutoTokenizer
-
-path = snapshot_download("jasirjru/shoprank-reranker-minilm-int8")
-tokenizer = AutoTokenizer.from_pretrained(path)
-session = ort.InferenceSession(f"{path}/model_int8.onnx", providers=["CPUExecutionProvider"])
-query = "usb c cable 6ft"
-products = ["Anker USB C to USB C cable, 6 ft Anker Black", "HDMI cable 10 ft"]  # title brand colour bullets
-enc = tokenizer([query] * len(products), products, truncation=True, max_length=128, padding=True,
-                return_tensors="np")
-scores = session.run(["logits"], {k: v.astype(np.int64) for k, v in enc.items()})[0].ravel()
-print(sorted(zip(scores, products), reverse=True))  # higher score = more relevant
-```
-Build each product text exactly as in training: title, brand, colour, bullets joined by single spaces,
-missing fields left out.
 
 ## Intended use
 Re-ranking a short candidate list (up to 200 products) for English product-search queries, e.g. after a
